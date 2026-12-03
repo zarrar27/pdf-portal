@@ -6,9 +6,8 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
-
+from fastapi.responses import RedirectResponse
 
 S3_BUCKET = os.environ["S3_BUCKET"]
 S3_PREFIX = os.getenv("S3_PREFIX", "pdfs/")
@@ -43,11 +42,13 @@ def list_pdfs():
         for obj in page.get("Contents", []):
             key = obj["Key"]
             if key.lower().endswith(".pdf"):
-                files.append({
-                    "name": key[len(S3_PREFIX):],
-                    "size_bytes": obj["Size"],
-                    "last_modified": obj["LastModified"].isoformat(),
-                })
+                files.append(
+                    {
+                        "name": key[len(S3_PREFIX) :],
+                        "size_bytes": obj["Size"],
+                        "last_modified": obj["LastModified"].isoformat(),
+                    }
+                )
     files.sort(key=lambda f: f["name"])
     return {"count": len(files), "files": files}
 
@@ -63,7 +64,7 @@ def get_pdf(filename: str, download: bool = False):
         s3.head_object(Bucket=S3_BUCKET, Key=key)
     except ClientError as err:
         if err.response["Error"]["Code"] in ("404", "NoSuchKey"):
-            raise HTTPException(status_code=404, detail="PDF not found")
+            raise HTTPException(status_code=404, detail="PDF not found") from err
         raise
 
     disposition = "attachment" if download else "inline"

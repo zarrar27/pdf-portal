@@ -26,7 +26,7 @@ The API container is only reachable inside the Docker network, never directly fr
 
 | Area | In use | Coming next |
 |---|---|---|
-| Backend | Python, FastAPI, Uvicorn, boto3 | Automated tests (pytest), linting (ruff) |
+| Backend | Python, FastAPI, Uvicorn, boto3, pytest, moto, ruff | |
 | Frontend | HTML, CSS, JavaScript, served by nginx | |
 | Cloud | AWS S3, IAM, AWS CLI | ECS Fargate, ECR, ALB, CloudFront, CloudWatch |
 | Containers | Docker (slim, non-root image), Docker Compose, nginx reverse proxy, health checks | |
@@ -130,3 +130,4 @@ Useful commands while it runs: `docker compose ps` (status and health), `docker 
 - **Layer caching:** copying `requirements.txt` before the code keeps rebuilds down to seconds.
 - **Compose reads the whole file for every command:** a fail-fast `${VAR:?}` on credentials broke even `docker compose ps`, so the check moved into the start script and the variables became pass-through.
 - **Restart policies ignore manual stops:** `docker compose kill` is respected as intentional; only a process that exits by itself is restarted.
+- **A passing test proves only what its assert can distinguish:** removing the sort did not fail any test, because S3 already returns keys in alphabetical order. Breaking code on purpose shows what a test really checks.
