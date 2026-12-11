@@ -30,7 +30,7 @@ The API container is only reachable inside the Docker network, never directly fr
 | Frontend | HTML, CSS, JavaScript, served by nginx | |
 | Cloud | AWS S3, IAM, AWS CLI | ECS Fargate, ECR, ALB, CloudFront, CloudWatch |
 | Containers | Docker (slim, non-root image), Docker Compose, nginx reverse proxy, health checks | |
-| Infrastructure as Code | – | Terraform |
+| Infrastructure as Code | Terraform (S3 bucket, remote state in S3 with locking) | |
 | CI/CD | Git, GitHub pull requests | GitHub Actions with OIDC |
 | Tooling | Bash scripts (strict mode) | |
 
@@ -52,7 +52,11 @@ pdf-portal/
 ├── backend/
 │   ├── main.py                # FastAPI app
 │   ├── requirements.txt       # pinned production dependencies
-│   ├── requirements-dev.txt   # local-only extras
+│   ├── requirements-dev.txt   # test and lint tools (pytest, moto, ruff)
+│   ├── pyproject.toml         # pytest and ruff settings
+│   ├── tests/
+│   │   ├── conftest.py        # fixtures: fake env vars, moto S3 bucket, test client
+│   │   └── test_api.py        # API tests, no real AWS needed
 │   ├── Dockerfile             # slim, non-root image
 │   ├── .dockerignore
 │   └── .env.example           # configuration template
@@ -62,6 +66,13 @@ pdf-portal/
 │   ├── config.docker.js       # same-origin config, copied into the image as config.js
 │   ├── nginx.conf             # static files + /api/ reverse proxy + /health
 │   └── Dockerfile             # nginx image with the frontend
+├── infra/                     # Terraform: everything that exists in AWS
+│   ├── versions.tf            # Terraform and AWS provider version pins
+│   ├── backend.tf             # remote state in S3 with lockfile locking
+│   ├── providers.tf           # region and default tags
+│   ├── variables.tf · outputs.tf
+│   ├── s3.tf                  # PDF bucket, versioning, public access block, encryption
+│   └── .terraform.lock.hcl    # exact provider version and checksums (committed)
 ├── sample-pdfs/               # local test files (not committed)
 └── scripts/
     ├── check-tools.sh         # verifies tools and AWS login
@@ -97,6 +108,33 @@ Open http://localhost:8080. Stop with Ctrl + C, then run `docker compose down`.
 
 Useful commands while it runs: `docker compose ps` (status and health), `docker compose logs -f api` (follow the API logs).
 
+## Tests and linting
+
+The tests run against an in-memory fake S3 ([moto](https://github.com/getmoto/moto)), so they need no AWS account or credentials.
+
+```bash
+cd backend
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+ruff check . && ruff format --check . && pytest --cov=main --cov-report=term-missing
+```
+Current coverage of `main.py`: 95%.
+
+## Infrastructure (Terraform)
+
+The PDF bucket and its settings (versioning, Block Public Access, SSE-S3 encryption) are managed by Terraform in `infra/`. The bucket was created by hand first and then adopted with `import` blocks; `prevent_destroy` protects it from accidental deletion.
+
+```bash
+aws login                                  # temporary credentials, no access keys
+cd infra
+terraform init                             # download the provider, connect to the S3 state
+terraform fmt -check -recursive && terraform validate
+terraform plan                             # "No changes" = AWS matches the code
+terraform apply                            # only after reading the plan
+```
+
+State is stored in a separate, versioned bucket (`pdf-portal-tfstate-zarrar27-2026`) with S3-native locking. That state bucket is the one resource created by hand (bootstrap), because Terraform needs it before it can read any state.
+
 ## Security decisions
 
 - **Private bucket** with Block Public Access; files are only reachable through short-lived presigned URLs.
@@ -116,8 +154,8 @@ Useful commands while it runs: `docker compose ps` (status and health), `docker 
 - [x] Static frontend with configurable CORS
 - [x] Docker image for the API
 - [x] Docker Compose with an nginx reverse proxy
-- [ ] Automated tests and linting
-- [ ] Infrastructure as code with Terraform
+- [x] Automated tests and linting
+- [x] Infrastructure as code with Terraform
 - [ ] CI/CD with GitHub Actions (OIDC, no stored keys)
 - [ ] Deployment to AWS ECS Fargate behind a load balancer
 - [ ] Monitoring and alarms with CloudWatch
@@ -131,3 +169,5 @@ Useful commands while it runs: `docker compose ps` (status and health), `docker 
 - **Compose reads the whole file for every command:** a fail-fast `${VAR:?}` on credentials broke even `docker compose ps`, so the check moved into the start script and the variables became pass-through.
 - **Restart policies ignore manual stops:** `docker compose kill` is respected as intentional; only a process that exits by itself is restarted.
 - **A passing test proves only what its assert can distinguish:** removing the sort did not fail any test, because S3 already returns keys in alphabetical order. Breaking code on purpose shows what a test really checks.
+- **Generated import config is a draft, not code:** `terraform plan -generate-config-out` copied read-only and deprecated attributes (`arn`, `bucket_prefix`, inline `versioning`) and failed; four short hand-written resources gave a clean `4 to import, 0 to change` plan.
+- **Drift detection:** versioning was suspended by hand, `terraform plan` showed `~ status = "Suspended" -> "Enabled"`, and `terraform apply` restored it. The code in Git stays the source of truth.
