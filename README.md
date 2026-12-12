@@ -22,15 +22,32 @@ flowchart LR
 
 The API container is only reachable inside the Docker network, never directly from the host.
 
+### On AWS
+
+```mermaid
+flowchart LR
+    U[Browser] -->|HTTP :80| L[Application Load Balancer<br/>2 public subnets, 2 AZs]
+    L -->|only from the ALB's<br/>security group| T
+    subgraph T[ECS Fargate task · ARM64]
+        N[nginx :80] -->|127.0.0.1:8000| A[FastAPI :8000]
+    end
+    A -->|task role:<br/>list + read pdfs/*| S[(Amazon S3<br/>private bucket)]
+    U ==>|presigned URL| S
+    R[(Amazon ECR)] -.->|pull images| T
+    T -.->|logs| C[CloudWatch Logs]
+```
+
+The same two images run on **ECS Fargate** inside a VPC. Both containers share the task's network, so nginx reaches the API on `127.0.0.1:8000` (set through the `API_UPSTREAM` variable). The task gets S3 access from its **IAM task role**: no keys anywhere.
+
 ## Tech stack
 
 | Area | In use | Coming next |
 |---|---|---|
 | Backend | Python, FastAPI, Uvicorn, boto3, pytest, moto, ruff | |
 | Frontend | HTML, CSS, JavaScript, served by nginx | |
-| Cloud | AWS S3, IAM, AWS CLI | ECS Fargate, ECR, ALB, CloudFront, CloudWatch |
+| Cloud | AWS S3, IAM, ECR, ECS Fargate (ARM64), Application Load Balancer, VPC, CloudWatch Logs | CloudFront, CloudWatch alarms |
 | Containers | Docker (slim, non-root image), Docker Compose, nginx reverse proxy, health checks | |
-| Infrastructure as Code | Terraform (S3 bucket, remote state in S3 with locking) | |
+| Infrastructure as Code | Terraform: two roots with separate state (long-lived storage, short-lived app layer) | |
 | CI/CD | Git, GitHub pull requests | GitHub Actions with OIDC |
 | Tooling | Bash scripts (strict mode) | |
 
@@ -64,15 +81,23 @@ pdf-portal/
 │   ├── index.html · styles.css · app.js
 │   ├── config.js              # API address when run without Docker
 │   ├── config.docker.js       # same-origin config, copied into the image as config.js
-│   ├── nginx.conf             # static files + /api/ reverse proxy + /health
+│   ├── nginx.conf.template    # static files + /api/ proxy to ${API_UPSTREAM} + /health
 │   └── Dockerfile             # nginx image with the frontend
-├── infra/                     # Terraform: everything that exists in AWS
+├── infra/                     # Terraform, long-lived layer (never destroyed)
 │   ├── versions.tf            # Terraform and AWS provider version pins
 │   ├── backend.tf             # remote state in S3 with lockfile locking
 │   ├── providers.tf           # region and default tags
 │   ├── variables.tf · outputs.tf
 │   ├── s3.tf                  # PDF bucket, versioning, public access block, encryption
-│   └── .terraform.lock.hcl    # exact provider version and checksums (committed)
+│   ├── ecr.tf                 # image repositories: immutable tags, scan on push, keep last 10
+│   ├── .terraform.lock.hcl    # exact provider version and checksums (committed)
+│   └── app/                   # short-lived layer, own state, destroyed after each session
+│       ├── network.tf         # VPC, 2 public subnets, internet gateway, routes
+│       ├── security.tf        # security groups: internet → ALB → tasks
+│       ├── alb.tf             # load balancer, target group, listener
+│       ├── iam.tf             # task execution role + task role (read pdfs/* only)
+│       ├── ecs.tf             # log group, cluster, task definition, service
+│       └── data.tf · variables.tf · outputs.tf · versions.tf · backend.tf · providers.tf
 ├── sample-pdfs/               # local test files (not committed)
 └── scripts/
     ├── check-tools.sh         # verifies tools and AWS login
@@ -135,6 +160,36 @@ terraform apply                            # only after reading the plan
 
 State is stored in a separate, versioned bucket (`pdf-portal-tfstate-zarrar27-2026`) with S3-native locking. That state bucket is the one resource created by hand (bootstrap), because Terraform needs it before it can read any state.
 
+## Deploy to AWS
+
+Images are tagged with the Git commit they were built from, so every running version can be traced back to its code.
+
+```bash
+aws login
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+REGISTRY="$ACCOUNT_ID.dkr.ecr.eu-north-1.amazonaws.com"
+TAG=$(git rev-parse --short HEAD)                 # build from a clean, committed tree
+
+aws ecr get-login-password --region eu-north-1 | docker login --username AWS --password-stdin "$REGISTRY"
+docker build --platform linux/arm64 --provenance=false -t "$REGISTRY/pdf-portal-api:$TAG" backend
+docker build --platform linux/arm64 --provenance=false -t "$REGISTRY/pdf-portal-web:$TAG" frontend
+docker push "$REGISTRY/pdf-portal-api:$TAG"
+docker push "$REGISTRY/pdf-portal-web:$TAG"
+
+cd infra/app
+terraform init
+terraform apply -var="image_tag=$TAG"           # waits until the service is healthy
+terraform output alb_url                          # open it in the browser
+```
+
+**Costs and the destroy routine.** The load balancer, its public IPv4 addresses and the Fargate task are billed per hour (about $0.05/hour together), even without visitors. The app layer is therefore created for a working session and removed afterwards:
+
+```bash
+terraform destroy -var="image_tag=$TAG"         # only infra/app; bucket and ECR are in a separate state
+```
+
+Tasks run in public subnets with a public IP to avoid the cost of a NAT gateway; their security group only accepts traffic from the load balancer. A production setup would use private subnets with a NAT gateway or VPC endpoints.
+
 ## Security decisions
 
 - **Private bucket** with Block Public Access; files are only reachable through short-lived presigned URLs.
@@ -145,6 +200,9 @@ State is stored in a separate, versioned bucket (`pdf-portal-tfstate-zarrar27-20
 - **Non-root API container** built from a slim base image.
 - **API not published:** only nginx is reachable from the host; the API sits inside the Docker network.
 - **Fail fast:** the API refuses to start without its required settings.
+- **IAM task role on AWS:** the container gets temporary credentials automatically and may only list the bucket and read `pdfs/*`.
+- **Network least privilege:** tasks accept traffic only from the load balancer's security group and may only make outbound HTTPS calls.
+- **Immutable image tags** in ECR with vulnerability scanning on push.
 
 ## Roadmap
 
@@ -157,7 +215,7 @@ State is stored in a separate, versioned bucket (`pdf-portal-tfstate-zarrar27-20
 - [x] Automated tests and linting
 - [x] Infrastructure as code with Terraform
 - [ ] CI/CD with GitHub Actions (OIDC, no stored keys)
-- [ ] Deployment to AWS ECS Fargate behind a load balancer
+- [x] Deployment to AWS ECS Fargate behind a load balancer
 - [ ] Monitoring and alarms with CloudWatch
 - [ ] CloudFront CDN and HTTPS
 
@@ -171,3 +229,7 @@ State is stored in a separate, versioned bucket (`pdf-portal-tfstate-zarrar27-20
 - **A passing test proves only what its assert can distinguish:** removing the sort did not fail any test, because S3 already returns keys in alphabetical order. Breaking code on purpose shows what a test really checks.
 - **Generated import config is a draft, not code:** `terraform plan -generate-config-out` copied read-only and deprecated attributes (`arn`, `bucket_prefix`, inline `versioning`) and failed; four short hand-written resources gave a clean `4 to import, 0 to change` plan.
 - **Drift detection:** versioning was suspended by hand, `terraform plan` showed `~ status = "Suspended" -> "Enabled"`, and `terraform apply` restored it. The code in Git stays the source of truth.
+- **Split Terraform state by lifecycle:** the bucket and ECR live in `infra/`, the hourly-billed app layer in `infra/app/` with its own state. `terraform destroy` there physically cannot touch the bucket.
+- **ARM64 end to end:** images built natively on an Apple Silicon Mac run on Graviton Fargate tasks, which are also about 20% cheaper. The task definition's `cpu_architecture` must match the image, or the task fails with `exec format error`.
+- **Provenance attestations in ECR:** BuildKit pushed an image index, the image and an attestation for one build, which counts three times against an image-count lifecycle rule. `--provenance=false` gives one plain image per push.
+- **Explicit `depends_on`:** the ECS service never references the listener, but ECS needs the target group attached to a load balancer first. When no reference shows Terraform the order, it has to be written down.
