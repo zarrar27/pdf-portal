@@ -31,13 +31,13 @@ data "aws_iam_policy_document" "trust_main_branch" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:aud"
-      values   = ["${var.github_oidc_subject}:ref:refs/heads/main"]
+      values   = ["sts.amazonaws.com"]
     }
 
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["${var.github_oidc_subject}:environment:production"]
+      values   = ["${var.github_oidc_subject}:ref:refs/heads/main"]
     }
   }
 }
