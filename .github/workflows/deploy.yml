@@ -1,0 +1,75 @@
+name: Deploy app layer
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "apply = start the app on AWS, destroy = remove it"
+        type: choice
+        options: [apply, destroy]
+        default: apply
+      image_tag:
+        description: "Image tag to run (leave empty for the latest main commit)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  terraform:
+    name: terraform ${{ inputs.action }}
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: infra/app
+    env:
+      ACTION: ${{ inputs.action }}
+      REQUESTED_TAG: ${{ inputs.image_tag }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Choose the image tag
+        id: tag
+        run: |
+          TAG="${REQUESTED_TAG:-${GITHUB_SHA::7}}"
+          if ! [[ "$TAG" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::'$TAG' does not look like a git SHA" >&2
+            exit 1
+          fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Using image tag: $TAG"
+
+      - name: Get temporary AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.16.5"
+          terraform_wrapper: false
+
+      - name: Terraform init
+        run: terraform init
+
+      - name: Terraform ${{ inputs.action }}
+        run: terraform "$ACTION" -auto-approve -var="image_tag=${{ steps.tag.outputs.value }}"
+
+      - name: Show the app URL
+        if: inputs.action == 'apply'
+        run: |
+          URL=$(terraform output -raw alb_url)
+          echo "### App is live: $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image tag: \`${{ steps.tag.outputs.value }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Remember to run this workflow again with **destroy** when you are done." >> "$GITHUB_STEP_SUMMARY"
+          
