@@ -118,20 +118,15 @@ data "aws_iam_policy_document" "deploy" {
   }
 
   statement {
-    sid       = "ReadExistingResources"
-    actions   = ["ecr:DescribeRepositories", "ecr:DescribeImages", "s3:ListBucket", "s3:GetBucketLocation"]
-    resources = concat([for repo in aws_ecr_repository.app : repo.arn], [aws_s3_bucket.pdfs.arn])
+    sid       = "ReadOurEcrRepositories"
+    actions   = ["ecr:Describe*", "ecr:List*", "ecr:BatchGetImage"]
+    resources = [for repo in aws_ecr_repository.app : repo.arn]
   }
 
   statement {
-    sid = "ManageOnlyTheEcsRoles"
-    actions = [
-      "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole",
-      "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:DeleteRolePolicy",
-      "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:ListRolePolicies",
-      "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole",
-    ]
-    resources = [local.ecs_roles]
+    sid       = "ReadThePdfBucketSettings"
+    actions   = ["s3:ListBucket", "s3:GetBucket*"]
+    resources = [aws_s3_bucket.pdfs.arn]
   }
 
   statement {
