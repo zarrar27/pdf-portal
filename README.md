@@ -1,5 +1,8 @@
 # PDF Portal
 
+[![CI](https://github.com/zarrar27/pdf-portal/actions/workflows/ci.yml/badge.svg)](https://github.com/zarrar27/pdf-portal/actions/workflows/ci.yml)
+[![Release images](https://github.com/zarrar27/pdf-portal/actions/workflows/release.yml/badge.svg)](https://github.com/zarrar27/pdf-portal/actions/workflows/release.yml)
+
 A web app for reading and downloading PDF files stored in **Amazon S3**, built step by step as a hands-on **DevOps learning project**: from a local Python API to containers, infrastructure as code and automated deployment on AWS.
 
 The S3 bucket stays **private**. The API hands out short-lived **presigned URLs**, so PDFs travel straight from S3 to the browser and never through the server.
@@ -48,7 +51,7 @@ The same two images run on **ECS Fargate** inside a VPC. Both containers share t
 | Cloud | AWS S3, IAM, ECR, ECS Fargate (ARM64), Application Load Balancer, VPC, CloudWatch Logs | CloudFront, CloudWatch alarms |
 | Containers | Docker (slim, non-root image), Docker Compose, nginx reverse proxy, health checks | |
 | Infrastructure as Code | Terraform: two roots with separate state (long-lived storage, short-lived app layer) | |
-| CI/CD | Git, GitHub pull requests | GitHub Actions with OIDC |
+| CI/CD | GitHub Actions (CI, release, deploy), OIDC to AWS, rulesets, environments with approval | |
 | Tooling | Bash scripts (strict mode) | |
 
 ## API
@@ -65,6 +68,10 @@ Interactive API docs are available at `/docs` while the API runs.
 
 ```
 pdf-portal/
+├── .github/workflows/
+│   ├── ci.yml                 # every PR: ruff, pytest, terraform fmt/validate, arm64 image builds
+│   ├── release.yml            # every merge to main: build + push images to ECR (OIDC)
+│   └── deploy.yml             # button: terraform apply/destroy of infra/app, needs approval
 ├── compose.yaml               # the whole local stack: web + api
 ├── backend/
 │   ├── main.py                # FastAPI app
@@ -90,6 +97,7 @@ pdf-portal/
 │   ├── variables.tf · outputs.tf
 │   ├── s3.tf                  # PDF bucket, versioning, public access block, encryption
 │   ├── ecr.tf                 # image repositories: immutable tags, scan on push, keep last 10
+│   ├── iam-github.tf          # GitHub OIDC provider + release and deploy roles
 │   ├── .terraform.lock.hcl    # exact provider version and checksums (committed)
 │   └── app/                   # short-lived layer, own state, destroyed after each session
 │       ├── network.tf         # VPC, 2 public subnets, internet gateway, routes
@@ -190,6 +198,29 @@ terraform destroy -var="image_tag=$TAG"         # only infra/app; bucket and ECR
 
 Tasks run in public subnets with a public IP to avoid the cost of a NAT gateway; their security group only accepts traffic from the load balancer. A production setup would use private subnets with a NAT gateway or VPC endpoints.
 
+## CI/CD
+
+```mermaid
+flowchart LR
+    PR[Pull request] --> CI[ci.yml<br/>ruff · pytest · terraform validate · docker build]
+    CI -->|4 required checks green| M[Merge to main]
+    M --> R[release.yml<br/>build arm64 images, push to ECR]
+    R --> D[deploy.yml<br/>Run workflow: apply or destroy]
+    D -->|approval in production environment| AWS[ECS Fargate behind ALB]
+```
+
+| Workflow | Trigger | AWS access | What it does |
+|---|---|---|---|
+| `ci.yml` | every pull request and push to `main` | none | lint, format check, tests, `terraform fmt`/`validate` for both roots (`init -backend=false`), arm64 image builds on a native arm64 runner |
+| `release.yml` | merge to `main` (or manual) | role `pdf-portal-github-ecr-push`, only from `main` | builds both images, pushes them to ECR tagged with the short commit SHA; skips tags that already exist |
+| `deploy.yml` | **Run workflow** button (`apply` or `destroy`, optional image tag for rollbacks) | role `pdf-portal-github-deploy`, only via the `production` environment | `terraform apply`/`destroy` in `infra/app`, after manual approval; prints the app URL in the run summary |
+
+**No AWS keys are stored in GitHub.** Workflows get temporary credentials through **OIDC**: GitHub signs a short-lived token, and the IAM roles' trust policies only accept tokens for this repository's `main` branch (release) or its `production` environment (deploy). The roles and the OIDC provider live in `infra/iam-github.tf` and are applied locally, so the pipeline can never change its own permissions.
+
+**`main` is protected by a ruleset:** changes need a pull request with all four CI checks green, and force pushes and deletion are blocked.
+
+**To deploy:** Actions → *Deploy app layer* → *Run workflow* → `apply` → approve. When done, run it again with `destroy`.
+
 ## Security decisions
 
 - **Private bucket** with Block Public Access; files are only reachable through short-lived presigned URLs.
@@ -203,6 +234,9 @@ Tasks run in public subnets with a public IP to avoid the cost of a NAT gateway;
 - **IAM task role on AWS:** the container gets temporary credentials automatically and may only list the bucket and read `pdfs/*`.
 - **Network least privilege:** tasks accept traffic only from the load balancer's security group and may only make outbound HTTPS calls.
 - **Immutable image tags** in ECR with vulnerability scanning on push.
+- **Keyless CI/CD:** GitHub Actions authenticates to AWS with OIDC; trust policies check the exact repository and branch or environment.
+- **Least-privilege pipeline roles:** the release role can only push to the two ECR repositories; the deploy role is limited to one region, the `pdf-portal-ecs-*` roles and the app layer's state file, and needs a human approval.
+- **Script injection protection:** workflow inputs reach shell steps only as environment variables and are validated.
 
 ## Roadmap
 
@@ -214,7 +248,7 @@ Tasks run in public subnets with a public IP to avoid the cost of a NAT gateway;
 - [x] Docker Compose with an nginx reverse proxy
 - [x] Automated tests and linting
 - [x] Infrastructure as code with Terraform
-- [ ] CI/CD with GitHub Actions (OIDC, no stored keys)
+- [x] CI/CD with GitHub Actions (OIDC, no stored keys)
 - [x] Deployment to AWS ECS Fargate behind a load balancer
 - [ ] Monitoring and alarms with CloudWatch
 - [ ] CloudFront CDN and HTTPS
@@ -233,3 +267,7 @@ Tasks run in public subnets with a public IP to avoid the cost of a NAT gateway;
 - **ARM64 end to end:** images built natively on an Apple Silicon Mac run on Graviton Fargate tasks, which are also about 20% cheaper. The task definition's `cpu_architecture` must match the image, or the task fails with `exec format error`.
 - **Provenance attestations in ECR:** BuildKit pushed an image index, the image and an attestation for one build, which counts three times against an image-count lifecycle rule. `--provenance=false` gives one plain image per push.
 - **Explicit `depends_on`:** the ECS service never references the listener, but ECS needs the target group attached to a load balancer first. When no reference shows Terraform the order, it has to be written down.
+- **GitHub's immutable OIDC subject (2026):** repositories created after mid-July 2026 send `repo:owner@ownerID/repo@repoID:...` instead of `repo:owner/repo:...`, so the first release failed with `Not authorized to perform sts:AssumeRoleWithWebIdentity`. The exact prefix is shown under Settings → Actions → OIDC.
+- **`aud` and `sub` are different checks:** a swapped value in the trust policy gives the same vague error; reading the applied policy line by line found it.
+- **Tuning least privilege with AccessDenied:** each error names the missing action and resource. Read-only wildcards (`ecr:Describe*`, `ecr:List*`, `s3:GetBucket*`) on specific ARNs ended the loop, and `git diff` between commits showed when a statement had been deleted by mistake.
+- **A failed apply is not lost:** Terraform records what it created in the state, so the next apply continues and a destroy cleans up everything.
