@@ -1,0 +1,57 @@
+name: Release images
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Build and push images (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Get temporary AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Show who we are
+        run: aws sts get-caller-identity
+
+      - name: Build and push both images
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          REGISTRY="$ACCOUNT_ID.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          TAG="${GITHUB_SHA::7}"
+
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+
+          for pair in api:backend web:frontend; do
+            NAME="${pair%%:*}"
+            DIR="${pair##*:}"
+            IMAGE="$REGISTRY/pdf-portal-$NAME:$TAG"
+
+            if aws ecr describe-images --repository-name "pdf-portal-$NAME" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+              echo "pdf-portal-$NAME:$TAG already exists, skipping"
+              continue
+            fi
+
+            docker build --provenance=false -t "$IMAGE" "$DIR"
+            docker push "$IMAGE"
+          done
+
+          echo "### Images released: \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Deploy with: \`image_tag=$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          
