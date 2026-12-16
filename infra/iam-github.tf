@@ -119,7 +119,7 @@ data "aws_iam_policy_document" "deploy" {
 
   statement {
     sid       = "ReadExistingResources"
-    actions   = ["ecr:DescribeRepositories", "s3:ListBucket", "s3:GetBucketLocation"]
+    actions   = ["ecr:DescribeRepositories", "ecr:DescribeImages", "s3:ListBucket", "s3:GetBucketLocation"]
     resources = concat([for repo in aws_ecr_repository.app : repo.arn], [aws_s3_bucket.pdfs.arn])
   }
 
