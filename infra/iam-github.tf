@@ -1,7 +1,7 @@
-variable "github_repository" {
-  description = "GitHub repository allowed to assume the CI/CD roles (owner/name)"
+variable "github_oidc_subject" {
+  description = "GitHub OIDC subject prefix (immutable format: repo:owner@ownerID/repo@repoID). See repo Settings > Actions > OIDC."
   type        = string
-  default     = "zarrar27/pdf-portal"
+  default     = "repo:zarrar27@46780944/pdf-portal@1462886617"
 }
 
 data "aws_caller_identity" "current" {}
@@ -31,13 +31,13 @@ data "aws_iam_policy_document" "trust_main_branch" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:aud"
-      values   = ["sts.amazonaws.com"]
+      values   = ["${var.github_oidc_subject}:ref:refs/heads/main"]
     }
 
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repository}:ref:refs/heads/main"]
+      values   = ["${var.github_oidc_subject}:environment:production"]
     }
   }
 }
@@ -94,7 +94,7 @@ data "aws_iam_policy_document" "trust_production_env" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repository}:environment:production"]
+      values   = ["${var.github_oidc_subject}:environment:production"]
     }
   }
 }
