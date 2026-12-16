@@ -130,6 +130,17 @@ data "aws_iam_policy_document" "deploy" {
   }
 
   statement {
+    sid = "ManageOnlyTheEcsRoles"
+    actions = [
+      "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole",
+      "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:DeleteRolePolicy",
+      "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole",
+    ]
+    resources = [local.ecs_roles]
+  }
+
+  statement {
     sid       = "PassEcsRolesToEcsOnly"
     actions   = ["iam:PassRole"]
     resources = [local.ecs_roles]
