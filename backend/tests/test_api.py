@@ -1,4 +1,5 @@
 import importlib
+import json
 import sys
 from urllib.parse import parse_qs, urlparse
 
@@ -73,3 +74,43 @@ def test_missing_bucket_env_fails_fast(aws_env, monkeypatch):
 
     with pytest.raises(KeyError, match="S3_BUCKET"):
         importlib.import_module("main")
+
+
+def access_records(caplog):
+    return [r for r in caplog.records if r.name == "pdf_portal.access"]
+
+
+def test_requests_are_logged_with_fields(client, sample_files, caplog):
+    caplog.set_level("INFO", logger="pdf_portal.access")
+
+    client.get("/api/pdfs/alpha.pdf", follow_redirects=False)
+
+    records = access_records(caplog)
+    assert len(records) == 1
+    fields = records[0].fields
+    assert fields["method"] == "GET"
+    assert fields["path"] == "/api/pdfs/alpha.pdf"
+    assert fields["status"] == 307
+    assert fields["pdf"] == "alpha.pdf"
+    assert fields["duration_ms"] >= 0
+
+
+def test_health_checks_are_not_logged(client, caplog):
+    caplog.set_level("INFO", logger="pdf_portal.access")
+
+    client.get("/health")
+
+    assert access_records(caplog) == []
+
+
+def test_log_lines_are_valid_json(client, sample_files, caplog):
+    caplog.set_level("INFO", logger="pdf_portal.access")
+    client.get("/api/pdfs/does-not-exist.pdf")
+    main = sys.modules["main"]
+
+    line = main.JsonFormatter().format(access_records(caplog)[0])
+
+    entry = json.loads(line)
+    assert entry["status"] == 404
+    assert entry["level"] == "INFO"
+    assert entry["time"].endswith("+00:00")
