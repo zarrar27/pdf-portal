@@ -26,3 +26,6 @@ sample-pdfs/*.pdf
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Terraform variable values (personal data, never committed)
+*.tfvars
