@@ -1,11 +1,16 @@
-"""PDF Portal API — version 2: lists PDFs in S3 and hands out presigned URLs."""
+"""PDF Portal API — version 3: lists PDFs in S3, hands out presigned URLs, logs JSON."""
 
+import json
+import logging
 import os
+import sys
+import time
+from datetime import UTC, datetime
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
@@ -15,6 +20,28 @@ URL_EXPIRY_SECONDS = int(os.getenv("URL_EXPIRY_SECONDS", "300"))
 AWS_REGION = os.environ["AWS_REGION"]
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 
+
+class JsonFormatter(logging.Formatter):
+    """Turn each log record into one line of JSON, so every field is searchable."""
+
+    def format(self, record):
+        entry = {
+            "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        entry.update(getattr(record, "fields", {}))
+        return json.dumps(entry)
+
+
+access_log = logging.getLogger("pdf_portal.access")
+if not access_log.handlers:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    access_log.addHandler(handler)
+    access_log.setLevel(logging.INFO)
+
 s3 = boto3.client(
     "s3",
     region_name=AWS_REGION,
@@ -22,9 +49,33 @@ s3 = boto3.client(
     config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
 )
 
-app = FastAPI(title="PDF Portal API", version="0.2.0")
+app = FastAPI(title="PDF Portal API", version="0.3.0")
 if CORS_ORIGINS:
     app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["GET"])
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    """Write one JSON log line per request (health checks are skipped)."""
+    if request.url.path == "/health":
+        return await call_next(request)
+
+    start = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        fields = {
+            "method": request.method,
+            "path": request.url.path,
+            "status": status,
+            "duration_ms": round((time.perf_counter() - start) * 1000, 1),
+        }
+        if request.url.path.startswith("/api/pdfs/"):
+            fields["pdf"] = request.url.path.removeprefix("/api/pdfs/")
+        access_log.info("request", extra={"fields": fields})
 
 
 @app.get("/health")
