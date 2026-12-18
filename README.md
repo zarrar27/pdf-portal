@@ -48,9 +48,10 @@ The same two images run on **ECS Fargate** inside a VPC. Both containers share t
 |---|---|---|
 | Backend | Python, FastAPI, Uvicorn, boto3, pytest, moto, ruff | |
 | Frontend | HTML, CSS, JavaScript, served by nginx | |
-| Cloud | AWS S3, IAM, ECR, ECS Fargate (ARM64), Application Load Balancer, VPC, CloudWatch Logs | CloudFront, CloudWatch alarms |
+| Cloud | AWS S3, IAM, ECR, ECS Fargate (ARM64), Application Load Balancer, VPC | CloudFront, ACM (HTTPS), auto scaling |
 | Containers | Docker (slim, non-root image), Docker Compose, nginx reverse proxy, health checks | |
 | Infrastructure as Code | Terraform: two roots with separate state (long-lived storage, short-lived app layer) | |
+| Observability | CloudWatch Logs (structured JSON), Logs Insights, metrics, alarms, dashboard, SNS email alerts | |
 | CI/CD | GitHub Actions (CI, release, deploy), OIDC to AWS, rulesets, environments with approval | |
 | Tooling | Bash scripts (strict mode) | |
 
@@ -98,6 +99,7 @@ pdf-portal/
 │   ├── s3.tf                  # PDF bucket, versioning, public access block, encryption
 │   ├── ecr.tf                 # image repositories: immutable tags, scan on push, keep last 10
 │   ├── iam-github.tf          # GitHub OIDC provider + release and deploy roles
+│   ├── alerts.tf              # SNS alert topic + email subscription (address in terraform.tfvars, not committed)
 │   ├── .terraform.lock.hcl    # exact provider version and checksums (committed)
 │   └── app/                   # short-lived layer, own state, destroyed after each session
 │       ├── network.tf         # VPC, 2 public subnets, internet gateway, routes
@@ -105,6 +107,7 @@ pdf-portal/
 │       ├── alb.tf             # load balancer, target group, listener
 │       ├── iam.tf             # task execution role + task role (read pdfs/* only)
 │       ├── ecs.tf             # log group, cluster, task definition, service
+│       ├── monitoring.tf      # alarms on the golden signals + CloudWatch dashboard
 │       └── data.tf · variables.tf · outputs.tf · versions.tf · backend.tf · providers.tf
 ├── sample-pdfs/               # local test files (not committed)
 └── scripts/
@@ -221,6 +224,36 @@ flowchart LR
 
 **To deploy:** Actions → *Deploy app layer* → *Run workflow* → `apply` → approve. When done, run it again with `destroy`.
 
+## Monitoring
+
+The API writes **one JSON log line per request** (method, path, status, duration, PDF name; health checks are skipped). Metrics come from the load balancer and ECS automatically. Alarms notify an **SNS topic** that emails both the problem and the recovery.
+
+| Alarm | Golden signal | Fires when |
+|---|---|---|
+| `pdf-portal-no-healthy-targets` | availability | no healthy task behind the load balancer for 2 minutes (missing data counts as down) |
+| `pdf-portal-app-5xx` | errors | 5 or more server errors per minute from the app, in 2 of 3 minutes |
+| `pdf-portal-alb-5xx` | errors | 5 or more 502/503/504 from the load balancer, in 2 of 3 minutes |
+| `pdf-portal-latency-p95` | latency | p95 response time above 1 second, in 3 of 5 minutes |
+| `pdf-portal-cpu-high` | saturation | average task CPU above 80%, in 3 of 5 minutes |
+
+The **`pdf-portal` dashboard** shows traffic, errors, p50/p95 latency, CPU and memory, healthy tasks and a table of the most opened PDFs. Alarms and dashboard live in `infra/app` and come and go with the app layer; the SNS topic lives in `infra/` so the email subscription only has to be confirmed once.
+
+Example **Logs Insights** queries on `/ecs/pdf-portal`:
+
+```
+filter logger = "pdf_portal.access"
+| stats count(*) as requests, pct(duration_ms, 95) as p95_ms by path
+| sort requests desc
+```
+
+```
+filter logger = "pdf_portal.access" and ispresent(pdf)
+| stats count(*) as opens by pdf
+| sort opens desc
+```
+
+Tested both ways: `aws cloudwatch set-alarm-state` for the notification path, and stopping the running task, which fired the alarm, let ECS start a replacement and sent the recovery email.
+
 ## Security decisions
 
 - **Private bucket** with Block Public Access; files are only reachable through short-lived presigned URLs.
@@ -250,7 +283,7 @@ flowchart LR
 - [x] Infrastructure as code with Terraform
 - [x] CI/CD with GitHub Actions (OIDC, no stored keys)
 - [x] Deployment to AWS ECS Fargate behind a load balancer
-- [ ] Monitoring and alarms with CloudWatch
+- [x] Monitoring and alarms with CloudWatch
 - [ ] CloudFront CDN and HTTPS
 
 ## Lessons learned
@@ -271,3 +304,6 @@ flowchart LR
 - **`aud` and `sub` are different checks:** a swapped value in the trust policy gives the same vague error; reading the applied policy line by line found it.
 - **Tuning least privilege with AccessDenied:** each error names the missing action and resource. Read-only wildcards (`ecr:Describe*`, `ecr:List*`, `s3:GetBucket*`) on specific ARNs ended the loop, and `git diff` between commits showed when a statement had been deleted by mistake.
 - **A failed apply is not lost:** Terraform records what it created in the state, so the next apply continues and a destroy cleans up everything.
+- **Logs are only useful if they can be queried:** one JSON line per request turned questions like "which PDFs are opened most?" into a one-line Logs Insights query. Skipping health checks keeps out thousands of useless lines a day.
+- **Alarms need patience:** "2 of 3 minutes" thresholds and recovery emails avoid alarm fatigue. When ECS heals faster than the alarm window, no email is the correct outcome.
+- **`(known after apply)` is not a deletion:** a plan showed the whole deploy policy as removed because it referenced a topic ARN that did not exist yet. The data source that builds the new policy showed every statement was kept.
