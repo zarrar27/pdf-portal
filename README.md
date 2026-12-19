@@ -29,9 +29,11 @@ The API container is only reachable inside the Docker network, never directly fr
 
 ```mermaid
 flowchart LR
-    U[Browser] -->|HTTP :80| L[Application Load Balancer<br/>2 public subnets, 2 AZs]
+    U[Browser] -->|HTTPS| CF[CloudFront<br/>edge cache]
+    CF -->|HTTP + secret header<br/>CloudFront IPs only| L[Application Load Balancer<br/>2 public subnets, 2 AZs]
     L -->|only from the ALB's<br/>security group| T
-    subgraph T[ECS Fargate task · ARM64]
+    AS[Application Auto Scaling<br/>2-4 tasks] -.->|desired count| T
+    subgraph T[ECS Fargate tasks · ARM64]
         N[nginx :80] -->|127.0.0.1:8000| A[FastAPI :8000]
     end
     A -->|task role:<br/>list + read pdfs/*| S[(Amazon S3<br/>private bucket)]
@@ -40,7 +42,7 @@ flowchart LR
     T -.->|logs| C[CloudWatch Logs]
 ```
 
-The same two images run on **ECS Fargate** inside a VPC. Both containers share the task's network, so nginx reaches the API on `127.0.0.1:8000` (set through the `API_UPSTREAM` variable). The task gets S3 access from its **IAM task role**: no keys anywhere.
+Visitors reach the app over **HTTPS through CloudFront**, which caches the frontend at the edge and passes `/api/*` through uncached. The same two images run on **ECS Fargate** inside a VPC, as 2 to 4 tasks spread over two availability zones. Both containers share the task's network, so nginx reaches the API on `127.0.0.1:8000` (set through the `API_UPSTREAM` variable). The task gets S3 access from its **IAM task role**: no keys anywhere.
 
 ## Tech stack
 
@@ -48,7 +50,7 @@ The same two images run on **ECS Fargate** inside a VPC. Both containers share t
 |---|---|---|
 | Backend | Python, FastAPI, Uvicorn, boto3, pytest, moto, ruff | |
 | Frontend | HTML, CSS, JavaScript, served by nginx | |
-| Cloud | AWS S3, IAM, ECR, ECS Fargate (ARM64), Application Load Balancer, VPC | CloudFront, ACM (HTTPS), auto scaling |
+| Cloud | AWS S3, IAM, ECR, ECS Fargate (ARM64), Application Load Balancer, VPC, CloudFront (HTTPS), Application Auto Scaling | Custom domain with Route 53 and ACM |
 | Containers | Docker (slim, non-root image), Docker Compose, nginx reverse proxy, health checks | |
 | Infrastructure as Code | Terraform: two roots with separate state (long-lived storage, short-lived app layer) | |
 | Observability | CloudWatch Logs (structured JSON), Logs Insights, metrics, alarms, dashboard, SNS email alerts | |
@@ -190,10 +192,10 @@ docker push "$REGISTRY/pdf-portal-web:$TAG"
 cd infra/app
 terraform init
 terraform apply -var="image_tag=$TAG"           # waits until the service is healthy
-terraform output alb_url                          # open it in the browser
+terraform output app_url                          # the CloudFront HTTPS address
 ```
 
-**Costs and the destroy routine.** The load balancer, its public IPv4 addresses and the Fargate task are billed per hour (about $0.05/hour together), even without visitors. The app layer is therefore created for a working session and removed afterwards:
+**Costs and the destroy routine.** The load balancer, its public IPv4 addresses and the Fargate tasks are billed per hour, even without visitors (CloudFront itself is pay per request and stays in the free tier here). The app layer is therefore created for a working session and removed afterwards:
 
 ```bash
 terraform destroy -var="image_tag=$TAG"         # only infra/app; bucket and ECR are in a separate state
@@ -254,6 +256,26 @@ filter logger = "pdf_portal.access" and ispresent(pdf)
 
 Tested both ways: `aws cloudwatch set-alarm-state` for the notification path, and stopping the running task, which fired the alarm, let ECS start a replacement and sent the recovery email.
 
+## Scaling and delivery
+
+| Piece | Setting | Why |
+|---|---|---|
+| **CloudFront** | default `*.cloudfront.net` certificate, `redirect-to-https`, HTTP/2 and HTTP/3, `PriceClass_100` | HTTPS without buying a domain; cheapest set of edge locations (Europe and North America) |
+| Default behavior | `Managed-CachingOptimized` | frontend files are served from the edge |
+| `/api/*` behavior | `Managed-CachingDisabled` + `Managed-AllViewerExceptHostHeader` | presigned URLs expire after 5 minutes, so API answers are never cached; query strings like `?download=true` still reach the API |
+| **ALB lock 1** | security group allows port 80 only from the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing` | nobody can reach the load balancer directly |
+| **ALB lock 2** | CloudFront adds a secret `X-Origin-Verify` header (`random_password`); a listener rule forwards only when it matches, everything else gets `403` | blocks other people's CloudFront distributions, which come from the same IP ranges |
+| **Auto scaling** | min 2, max 4 tasks; target tracking on CPU (60%) and `ALBRequestCountPerTarget` (300/minute); scale out after 60 s, scale in after 300 s | one task per AZ at all times, capped cost, scale out fast and in slowly |
+| `ignore_changes = [desired_count]` | on the ECS service | after creation the autoscaler owns the task count, so Terraform plans don't fight it |
+
+**Tested:**
+
+- `http://` answers `301` to `https://`, and the browser shows the padlock.
+- A direct request to the load balancer times out (dropped by the security group).
+- `app.js`: first `Miss from cloudfront`, then `Hit from cloudfront`. `/api/pdfs`: always `Miss`.
+- Stopping one of two tasks while requesting the API every second for a minute: **60 of 60 answers were `200`**.
+- About 18,000 API requests in 3 minutes: the autoscaler went from 2 straight to the maximum of **4 tasks**, and back to 2 after the load stopped.
+
 ## Security decisions
 
 - **Private bucket** with Block Public Access; files are only reachable through short-lived presigned URLs.
@@ -265,6 +287,8 @@ Tested both ways: `aws cloudwatch set-alarm-state` for the notification path, an
 - **API not published:** only nginx is reachable from the host; the API sits inside the Docker network.
 - **Fail fast:** the API refuses to start without its required settings.
 - **IAM task role on AWS:** the container gets temporary credentials automatically and may only list the bucket and read `pdfs/*`.
+- **HTTPS for visitors:** CloudFront redirects HTTP to HTTPS. (CloudFront to the load balancer is HTTP inside AWS's network; end-to-end TLS would need a custom domain and an ACM certificate.)
+- **Locked origin:** the load balancer accepts only CloudFront's IP ranges and only requests carrying the secret origin header; the secret lives in the encrypted Terraform state, never in Git.
 - **Network least privilege:** tasks accept traffic only from the load balancer's security group and may only make outbound HTTPS calls.
 - **Immutable image tags** in ECR with vulnerability scanning on push.
 - **Keyless CI/CD:** GitHub Actions authenticates to AWS with OIDC; trust policies check the exact repository and branch or environment.
@@ -284,7 +308,7 @@ Tested both ways: `aws cloudwatch set-alarm-state` for the notification path, an
 - [x] CI/CD with GitHub Actions (OIDC, no stored keys)
 - [x] Deployment to AWS ECS Fargate behind a load balancer
 - [x] Monitoring and alarms with CloudWatch
-- [ ] CloudFront CDN and HTTPS
+- [x] CloudFront CDN, HTTPS and auto scaling
 
 ## Lessons learned
 
@@ -307,3 +331,6 @@ Tested both ways: `aws cloudwatch set-alarm-state` for the notification path, an
 - **Logs are only useful if they can be queried:** one JSON line per request turned questions like "which PDFs are opened most?" into a one-line Logs Insights query. Skipping health checks keeps out thousands of useless lines a day.
 - **Alarms need patience:** "2 of 3 minutes" thresholds and recovery emails avoid alarm fatigue. When ECS heals faster than the alarm window, no email is the correct outcome.
 - **`(known after apply)` is not a deletion:** a plan showed the whole deploy policy as removed because it referenced a topic ARN that did not exist yet. The data source that builds the new policy showed every statement was kept.
+- **"Error from cloudfront" means the origin answered with an error code:** `curl -I` sends `HEAD`, which FastAPI's `GET` routes answer with `405`. A real `GET` returned `200`. Check the status code before blaming the CDN.
+- **Target tracking calculates, it doesn't step:** at ten times the target request rate it jumped from 2 to the maximum of 4 in one action. `max_capacity` is what keeps a traffic spike from becoming a surprise bill.
+- **Global services need global permissions:** CloudFront's API lives in `us-east-1`, so a policy limited to `eu-north-1` blocks it; it gets its own statement without the region condition.
