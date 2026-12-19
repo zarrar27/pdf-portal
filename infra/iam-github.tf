@@ -107,7 +107,7 @@ resource "aws_iam_role" "github_deploy" {
 data "aws_iam_policy_document" "deploy" {
   statement {
     sid       = "AppLayerServicesInOurRegionOnly"
-    actions   = ["ec2:*", "elasticloadbalancing:*", "ecs:*", "logs:*", "cloudwatch:*"]
+    actions   = ["ec2:*", "elasticloadbalancing:*", "ecs:*", "logs:*", "cloudwatch:*", "application-autoscaling:*"]
     resources = ["*"]
 
     condition {
@@ -116,6 +116,13 @@ data "aws_iam_policy_document" "deploy" {
       values   = [var.region]
     }
   }
+
+  statement {
+    sid       = "CloudFrontIsGlobal"
+    actions   = ["cloudfront:*"]
+    resources = ["*"]
+  }
+
 
   statement {
     sid       = "ReadOurEcrRepositories"
@@ -172,7 +179,7 @@ data "aws_iam_policy_document" "deploy" {
     condition {
       test     = "StringEquals"
       variable = "iam:AWSServiceName"
-      values   = ["ecs.amazonaws.com", "elasticloadbalancing.amazonaws.com"]
+      values   = ["ecs.amazonaws.com", "elasticloadbalancing.amazonaws.com", "ecs.application-autoscaling.amazonaws.com"]
     }
   }
 
