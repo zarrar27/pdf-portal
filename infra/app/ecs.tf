@@ -73,7 +73,7 @@ resource "aws_ecs_service" "app" {
   name            = var.project
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.app.arn
-  desired_count   = 1
+  desired_count   = 2
   launch_type     = "FARGATE"
 
   network_configuration {
@@ -95,7 +95,11 @@ resource "aws_ecs_service" "app" {
     rollback = true
   }
 
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+
   wait_for_steady_state = true
 
-  depends_on = [aws_lb_listener.http]
+  depends_on = [aws_lb_listener_rule.from_cloudfront]
 }
