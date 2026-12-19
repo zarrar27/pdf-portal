@@ -17,3 +17,8 @@ output "log_group" {
 output "dashboard_url" {
   value = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards/dashboard/${aws_cloudwatch_dashboard.main.dashboard_name}"
 }
+
+output "app_url" {
+  description = "Public HTTPS address of the app (CloudFront)"
+  value       = "https://${aws_cloudfront_distribution.main.domain_name}"
+}

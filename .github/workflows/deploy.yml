@@ -68,7 +68,7 @@ jobs:
       - name: Show the app URL
         if: inputs.action == 'apply'
         run: |
-          URL=$(terraform output -raw alb_url)
+          URL=$(terraform output -raw app_url)
           echo "### App is live: $URL" >> "$GITHUB_STEP_SUMMARY"
           echo "Image tag: \`${{ steps.tag.outputs.value }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Remember to run this workflow again with **destroy** when you are done." >> "$GITHUB_STEP_SUMMARY"

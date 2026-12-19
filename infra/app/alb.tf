@@ -8,6 +8,11 @@ resource "aws_lb" "main" {
   drop_invalid_header_fields = true
 }
 
+resource "random_password" "origin_verify" {
+  length  = 32
+  special = false
+}
+
 resource "aws_lb_target_group" "web" {
   name        = "${var.project}-web"
   vpc_id      = aws_vpc.main.id
@@ -33,7 +38,29 @@ resource "aws_lb_listener" "http" {
   protocol          = "HTTP"
 
   default_action {
+    type = "fixed-response"
+
+    fixed_response {
+      content_type = "text/plain"
+      message_body = "Access denied"
+      status_code  = "403"
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "from_cloudfront" {
+  listener_arn = aws_lb_listener.http.arn
+  priority     = 10
+
+  action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.web.arn
+  }
+
+  condition {
+    http_header {
+      http_header_name = "X-Origin-Verify"
+      values           = [random_password.origin_verify.result]
+    }
   }
 }
